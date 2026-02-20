@@ -1,0 +1,10 @@
+.venv/
+bin/
+lib/
+lib64/
+share/
+site-packages/
+pyvenv.cfg
+__pycache__/
+*.pyc
+.goutputstream-*
