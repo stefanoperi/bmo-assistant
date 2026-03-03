@@ -1,16 +1,70 @@
+# Virtual environments
 .venv/
+venv/
+ENV/
+env/
 bin/
 lib/
 lib64/
 share/
 site-packages/
 pyvenv.cfg
+
+# Python
 __pycache__/
-*.pyc
-.goutputstream-*
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib64
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Models and large files
 models/
+!models/.gitkeep
+*.onnx
+*.tflite
 *.pt
 *.bin
 *.ckpt
-*.onnx
+*.gguf
+*.safetensors
+
+# Audio files
+*.wav
+*.mp3
+*.ogg
+*.flac
+
+# Generated files
+.goutputstream-*
+*.log
+.env
+.env.local
+output/
+temp/
+tmp/
 
