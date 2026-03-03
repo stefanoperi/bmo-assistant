@@ -7,11 +7,15 @@ import queue
 import time
 import numpy as np
 import openwakeword
+import pyaudio
 from src.core.state_machine import StateMachine, BMOState
 from src.core.interrupt_controller import InterruptController
 from src.audio.audio_capturer import AudioCapturer 
 from src.audio.vad import Vad, SpeechCollector
-
+from src.engines.whisper import WhisperSTTEngine
+from src.engines.llm import QwenEngine
+from src.engines.tts import PiperTTSEngine
+from src.utils.silence_alsa import ignore_stderr
 
 class BMO:    
     def __init__(self):
@@ -19,213 +23,188 @@ class BMO:
         self.state_machine = StateMachine()
         self.interrupt_controller = InterruptController()
         
-        # Colas de comunicación
-        self.input_queue = queue.Queue(maxsize=10)   # Audio capturado → Processor
-        self.output_queue = queue.Queue(maxsize=10)  # Audio TTS → Player
+        # Parámetros de robustez
+        self.INTERRUPT_CONFIRMATION_FRAMES = 15 
+        self.consecutive_speech_frames = 0
+        self.LISTENING_TIMEOUT = 30  # segundos sin utterance para ir a IDLE
         
-        # Engines (TODO: implementar)
-        self.stt_engine = None
-        self.llm_engine = None
-        self.tts_engine = None
-        self.vad = Vad(aggressiveness=2)
-        self.audio_capturer = AudioCapturer()
-        self.audio_player = None
-        self.speech_collector = SpeechCollector(self.vad)
-  
-
+        # Idioma
+        self.language = "en"
+        
+        # Colas
+        self.input_queue = queue.Queue(maxsize=1)
+        self.output_queue = queue.Queue(maxsize=10)
+        
+        # Engines
         try:
+            self.vad = Vad(aggressiveness=3)
+            self.audio_capturer = AudioCapturer()
+            self.speech_collector = SpeechCollector(self.vad)
+
+            with ignore_stderr():
+                self.stt_engine = WhisperSTTEngine(model_path="small", language=self.language)
+
+            self.llm_engine = QwenEngine(model_name="qwen2.5:3b", language=self.language) 
+            self.tts_engine = PiperTTSEngine()
             self.wake_model = openwakeword.Model(wakeword_model_paths=["models/bmo.onnx"])
-            print("✅ Wake word model loaded successfully")
         except Exception as e:
-            print(f"❌ Error loading wake word model: {e}")
-            self.wake_model = None
+            print(f"❌ Error al inicializar BMO: {e}")
+            raise e    
         
-        # Threads
+        
+        self._pyaudio_out = pyaudio.PyAudio()
+        self.output_stream = self._pyaudio_out.open(
+            format=pyaudio.paInt16,
+            channels=1,
+            rate=self.tts_engine.sample_rate, # Piper suele usar 22050Hz
+            output=True
+        )
         self._threads = []
         self._running = False
-    
+        self.listening_start_time = None
     
     def start(self):
-        """Inicia los 3 threads principales"""
         self._running = True
+        with ignore_stderr():
+            self.audio_capturer.start()
         
-        # Thread 1: InputMonitor (captura audio)
-        self.audio_capturer.start()
         t1 = threading.Thread(target=self._input_monitor_loop, daemon=True)
-        t1.start()
-        self._threads.append(t1)
-        """ 
-        # Thread 2: Processor (STT → LLM → TTS)
         t2 = threading.Thread(target=self._processor_loop, daemon=True)
-        t2.start()
-        self._threads.append(t2)
+        t3 = threading.Thread(target=self._player_loop, daemon=True) 
         
-        # Thread 3: Player (reproduce audio)
-        t3 = threading.Thread(target=self._player_loop, daemon=True)
-        t3.start()
-        self._threads.append(t3)
-        """
+        for t in [t1, t2, t3]:
+            t.start()
+            self._threads.append(t)
+            
         self.state_machine.transition_to(BMOState.IDLE)
         print("✅ BMO iniciado")
         
-    
-    
     def stop(self):
-        """Detiene todos los threads"""
         self._running = False
         for t in self._threads:
             t.join(timeout=2.0)
         print("🛑 BMO detenido")
     
-    
     def interrupt(self):
-        """Interrumpe el procesamiento actual"""
-        print("🚨 INTERRUPCIÓN")
+        print("⚡ ¡Interrupción detectada!")
         self.interrupt_controller.set_interrupt()
+        self._clear_queue(self.input_queue)
         self._clear_queue(self.output_queue)
-        # TODO: detener audio player inmediatamente
         self.state_machine.transition_to(BMOState.LISTENING)
-    
-    
-    # ========================================
-    # THREAD 1: INPUT MONITOR
-    # ========================================
-    def _input_monitor_loop(self):
-        """
-        Captura audio constantemente, detecta wake word y utterances
-        """
-        frame_count = 0
-        
-        while self._running:
-            audio_chunk = self.audio_capturer.read_frame()  # 80ms
-            frame_count += 1
-            current_state = self.state_machine.current_state
-            
-            # Keep raw int16 frames
-            audio_int16 = np.frombuffer(audio_chunk, dtype=np.int16)
+        self.listening_start_time = time.time()
 
-            # ── 1. Wake word detection (solo en IDLE) ─────────────────────
+    def set_language(self, lang):
+        if lang in ["en", "es", "de"]:
+            self.language = lang
+            self.stt_engine.language = lang
+            self.llm_engine.language = lang
+            print(f"🌍 Idioma cambiado a: {lang}")
+        else:
+            print(f"❌ Idioma no soportado: {lang}")
+
+    # --- THREAD 1: INPUT MONITOR ---
+    def _input_monitor_loop(self):
+        while self._running:
+            audio_chunk = self.audio_capturer.read_frame()
+            current_state = self.state_machine.current_state
+            audio_int16 = np.frombuffer(audio_chunk, dtype=np.int16)
+    
+            # Timeout en LISTENING
+            if current_state == BMOState.LISTENING and self.listening_start_time and time.time() - self.listening_start_time > self.LISTENING_TIMEOUT:
+                self.state_machine.transition_to(BMOState.IDLE)
+                self.listening_start_time = None
+                continue
+    
             if current_state == BMOState.IDLE and self.wake_model:
                 prediction = self.wake_model.predict(audio_int16)
-                score = prediction.get('bmo', 0.0)
-
-                # Detectar wake word
-                if score > 0.5:
-                    print(f"🎤 Wake word detectado! (score: {score:.3f})")
+                if prediction.get('bmo', 0.0) > 0.5:
+                    print("Hola, ese soy yo! Score:", prediction['bmo'])
                     self.state_machine.transition_to(BMOState.LISTENING)
                     self.speech_collector.reset()
-            
-            # ── 2. VAD para interrupciones y speech collection ───────────
-            # Split 80ms into 4 chunks of 20ms
-            chunk_size_bytes = 640  # 20ms * 16000 * 2 / 1000 = 640 bytes
-            chunks = [audio_chunk[i:i+chunk_size_bytes] for i in range(0, len(audio_chunk), chunk_size_bytes)]
+                    self.listening_start_time = time.time()
+
+            chunk_size = 640
+            chunks = [audio_chunk[i:i+chunk_size] for i in range(0, len(audio_chunk), chunk_size)]
             
             for chunk_bytes in chunks:
                 has_speech = self.vad.is_speech(chunk_bytes)
                 
-                # Interrupción inmediata
-                if has_speech and current_state in [BMOState.THINKING, BMOState.SPEAKING]:
-                    self.interrupt()
-                    break  # salir del loop de chunks
-                
-                # Speech collection en LISTENING
-                if current_state == BMOState.LISTENING:
-                    utterance = self.speech_collector.process_frame(chunk_bytes)
-                    
-                    if utterance:
-                        print(f"📝 Utterance capturado: {len(utterance)} bytes")
-                        try:
-                            self.input_queue.put_nowait(utterance)
-                            self.state_machine.transition_to(BMOState.THINKING)
-                        except:
-                            print("⚠ Input queue llena")
-                            self.state_machine.transition_to(BMOState.IDLE)
-                        break  # salir del loop de chunks
+                if current_state in [BMOState.THINKING, BMOState.SPEAKING]:
+                    if has_speech:
+                        self.listening_start_time = time.time()  
+                        self.consecutive_speech_frames += 1
+                        if self.consecutive_speech_frames >= self.INTERRUPT_CONFIRMATION_FRAMES:
+                            self.interrupt()
+                            self.consecutive_speech_frames = 0
+                            break
+                    else:
+                        self.consecutive_speech_frames = max(0, self.consecutive_speech_frames - 1)
 
-    
-    # ========================================
-    # THREAD 2: PROCESSOR
-    # ========================================
+                if self.state_machine.current_state == BMOState.LISTENING:
+                    utterance = self.speech_collector.process_frame(chunk_bytes)
+                    if utterance:
+                        self._clear_queue(self.input_queue)
+                        self.input_queue.put_nowait(utterance)
+                        self.state_machine.transition_to(BMOState.THINKING)
+                        self.listening_start_time = None
+
+    # --- THREAD 2: PROCESSOR ---
     def _processor_loop(self):
-        """
-        Pipeline: STT → LLM → TTS
-        
-        TODO: Implementar engines en src/engines/
-        """
         while self._running:
             try:
-                # Esperar audio
                 audio_data = self.input_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             
             self.interrupt_controller.clear_interrupt()
-            
-            # 1. STT
-            print("📝 STT...")
-            # TODO: text = self.stt_engine.transcribe(audio_data)
-            text = "[SIMULACIÓN] Hola BMO"
-            
-            if self.interrupt_controller.is_interrupted():
-                continue
-            
-            # 2. LLM (streaming)
             self.state_machine.transition_to(BMOState.THINKING)
-            print("🤔 LLM...")
+            text = self.stt_engine.transcribe(audio_data, self.interrupt_controller)
             
-            # TODO: for chunk in self.llm_engine.generate_stream(text):
-            response_chunks = ["Hola,", "soy BMO.", "¿Cómo estás?"]
+            if self.interrupt_controller.is_interrupted() or not text:
+                continue
+                
+            print(f"📝 Tú: {text}")
+           
             
-            for i, chunk in enumerate(response_chunks):
+            sentence_buffer = ""
+            for chunk in self.llm_engine.generate_stream(text, self.interrupt_controller):
                 if self.interrupt_controller.is_interrupted():
+                    listening_start_time = time.time()  # Reiniciar timeout si fue interrumpido durante la generación
                     break
-                
-                if i == 0:
-                    self.state_machine.transition_to(BMOState.SPEAKING)
-                
-                # 3. TTS
-                print(f"🗣️  TTS: {chunk}")
-                # TODO: audio_chunk = self.tts_engine.synthesize(chunk)
-                time.sleep(0.3)
-                audio_chunk = f"[AUDIO: {chunk}]"
-                
-                if self.interrupt_controller.is_interrupted():
-                    break
-                
-                self.output_queue.put(audio_chunk)
-            
+                print(f"{chunk}", end="", flush=True)
+                sentence_buffer += chunk
+                if chunk in [".", "!", "?", "\n"]:
+                    audio = self.tts_engine.synthesize(sentence_buffer)
+                    self.output_queue.put(audio)
+                    sentence_buffer = "" # Limpiamos para la siguiente frase
+            print()
             if not self.interrupt_controller.is_interrupted():
-                self.state_machine.transition_to(BMOState.IDLE)
-    
-    
-    # ========================================
-    # THREAD 3: PLAYER
-    # ========================================
+                if sentence_buffer.strip():
+                    audio = self.tts_engine.synthesize(sentence_buffer)
+                    self.output_queue.put(audio)
+                self.output_queue.put(None) # Fin de la respuesta
+ 
     def _player_loop(self):
-        """
-        Reproduce audio de respuestas
-        
-        TODO: Implementar en src/audio/player.py
-        """
         while self._running:
-            try:
-                audio_chunk = self.output_queue.get(timeout=1.0)
-            except queue.Empty:
-                continue
-            
-            if self.interrupt_controller.is_interrupted():
-                continue
-            
-            print(f"🔊 {audio_chunk}")
-            # TODO: self.audio_player.play(audio_chunk)
-            time.sleep(0.5)
+                try:    
+                    audio = self.output_queue.get(timeout=0.1)
+                    if audio is None:
+                        print("BMO ha terminado de hablar.")  
+                        if not self.interrupt_controller.is_interrupted():
+                            self.state_machine.transition_to(BMOState.LISTENING)
+                            self.listening_start_time = time.time()
+                            continue
+
+                    if self.state_machine.current_state != BMOState.SPEAKING:
+                        self.state_machine.transition_to(BMOState.SPEAKING)
+
+                    self.output_stream.write(audio)
+                except queue.Empty:
+                    continue
     
-    
-    # ========================================
-    # UTILS
-    # ========================================
+    # --- UTILS ---
     def _clear_queue(self, q):
-        """Vacía una cola"""
+        """Elimina el contenido de una cola de forma segura"""
         while not q.empty():
             try:
                 q.get_nowait()
