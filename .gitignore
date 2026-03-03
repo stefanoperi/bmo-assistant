@@ -8,3 +8,9 @@ pyvenv.cfg
 __pycache__/
 *.pyc
 .goutputstream-*
+models/
+*.pt
+*.bin
+*.ckpt
+*.onnx
+
